@@ -191,8 +191,9 @@ impl<'a> Reader<'a> {
         let n = self.len(9)?;
         let value = match self.u8()? {
             0 => Value::Obj,
-            1 => Value::True,
-            2 => Value::False,
+            // BZ85 uses tag 1 for false and tag 2 for true.
+            1 => Value::False,
+            2 => Value::True,
             3 => Value::U8(self.u8()?),
             4 => Value::I32(self.i32()?),
             5 => Value::F64(self.f64()?),
@@ -239,14 +240,19 @@ pub fn write(file: &File) -> Vec<u8> {
 }
 
 fn section_bytes(root: &Node) -> Vec<u8> {
-    fn collect<'a>(n: &'a Node, names: &mut Vec<&'a str>) {
-        if !n.name.is_empty() && !names.contains(&n.name.as_str()) {
+    use std::collections::HashMap;
+    // Keep the first-seen dictionary order on disk; index lookups must not
+    // become quadratic when an export contains many drilling definitions.
+    fn collect<'a>(n: &'a Node, names: &mut Vec<&'a str>, indices: &mut HashMap<&'a str, i32>) {
+        if !n.name.is_empty() && !indices.contains_key(n.name.as_str()) {
+            indices.insert(&n.name, names.len() as i32);
             names.push(&n.name);
         }
-        n.children.iter().for_each(|c| collect(c, names));
+        n.children.iter().for_each(|c| collect(c, names, indices));
     }
     let mut names = vec![""];
-    collect(root, &mut names);
+    let mut indices = HashMap::new();
+    collect(root, &mut names, &mut indices);
     let mut out = Vec::new();
     out.extend_from_slice(&(names.len() as u32).to_le_bytes());
     for n in &names {
@@ -255,7 +261,7 @@ fn section_bytes(root: &Node) -> Vec<u8> {
         out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
         out.extend_from_slice(&bytes);
     }
-    let index = |name: &str| -> i32 { if name.is_empty() { -1 } else { names.iter().position(|n| *n == name).expect("name in the dictionary") as i32 } };
+    let index = |name: &str| -> i32 { if name.is_empty() { -1 } else { *indices.get(name).expect("name in the dictionary") } };
     fn node(n: &Node, index: &dyn Fn(&str) -> i32, out: &mut Vec<u8>, root: bool) {
         // The section root is written with its own name index; list elements with −1.
         let i = if root && n.name.is_empty() { 0 } else { index(&n.name) };
@@ -263,8 +269,8 @@ fn section_bytes(root: &Node) -> Vec<u8> {
         out.extend_from_slice(&(n.children.len() as u32).to_le_bytes());
         match &n.value {
             Value::Obj => out.push(0),
-            Value::True => out.push(1),
-            Value::False => out.push(2),
+            Value::False => out.push(1),
+            Value::True => out.push(2),
             Value::U8(v) => out.extend_from_slice(&[3, *v]),
             Value::I32(v) => {
                 out.push(4);
@@ -300,6 +306,23 @@ fn section_bytes(root: &Node) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Native B3D encodes ClipPanel=false as tag 1 (or an omitted Clip),
+    /// and ClipPanel=true as tag 2. A self-round-trip cannot detect swapped tags.
+    #[test]
+    fn boolean_tags_match_bazis() {
+        // One named leaf: dictionary ["Clip"], name index 0, no children, type byte.
+        let mut bytes = vec![1, 0, 0, 0, 4, 0, 0, 0, b'C', b'l', b'i', b'p',
+            0, 0, 0, 0, 0, 0, 0, 0, 1];
+        for (tag, value) in [(1, Value::False), (2, Value::True)] {
+            *bytes.last_mut().unwrap() = tag;
+            let native = Reader { b: &bytes, p: 0 }.section().unwrap();
+            assert_eq!(native.name, "Clip");
+            assert_eq!(native.value, value, "native type tag {tag}");
+            let encoded = section_bytes(&Node { name: "Clip".into(), value, children: Vec::new() });
+            assert_eq!(encoded.last(), Some(&tag), "written type tag {tag}");
+        }
+    }
 
     #[test]
     fn write_then_parse_is_identity() {
