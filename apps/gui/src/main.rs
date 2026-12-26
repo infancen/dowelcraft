@@ -1548,6 +1548,9 @@ impl App {
         if let Some(m) = self.meshes.get(source) {
             return m.clone();
         }
+        if source.is_empty() {
+            return self.meshes.entry(String::new()).or_default().clone();
+        }
         let mesh = match dowel::library::read(std::path::Path::new(source)) {
             Ok(m) => m.mesh,
             Err(e) => {
@@ -2025,6 +2028,7 @@ impl App {
             ui.heading(crate::i18n::t(format!("Countertop “{}”", c.name)));
             editors::countertop_editor(ui, &project, c, &mut cmds);
         } else if let Some(fp) = project.panels().into_iter().find(|f| f.id == part.id) {
+            editors::led_groove(ui, fp, p.thickness, &mut cmds);
             self.fastener_panel(ui, &project, fp.id, &mut cmds);
             ui.heading(crate::i18n::t("Panel"));
             let vars = vec![(["L", bazis("alias.L")], p.size.0, "length"), (["W", bazis("alias.W")], p.size.1, "width"), (["T", bazis("alias.T")], p.thickness, "thickness")];
@@ -2097,7 +2101,7 @@ impl App {
                 }
             });
             let (tool, size) = self.contour_tool;
-            if let Some(c) = editors::contour_view(ui, &fp.segs, &fp.edges, 260.0) {
+            if let Some(c) = editors::contour_view(ui, &fp.segs, &fp.edges, 260.0, None) {
                 match (tool, c.segment, c.vertex) {
                     (ContourTool::Edge, Some(i), _) => {
                         let same = fp.edges.iter().any(|e| e.segment == i && edge.as_deref().is_some_and(|n| panel::material_name(&e.material) == n));
@@ -2212,6 +2216,12 @@ impl App {
             .into_iter()
             .map(|(f, frame)| {
                 let mesh = if f.source.is_empty() && f.kind == dowel::i18n::bazis("library.leg") { self.leg_mesh(f.hi[1]) } else { self.furniture_mesh(&f.source) };
+                let mesh = if mesh.is_empty() && viewport::is_rail(&f) {
+                    let key = format!("\0rail {:?} {:?}", f.lo, f.hi);
+                    self.meshes.entry(key).or_insert_with(|| std::sync::Arc::new(viewport::rail_mesh(f.lo, f.hi))).clone()
+                } else {
+                    mesh
+                };
                 viewport::FurnView { id: f.id, frame, lo: f.lo, hi: f.hi, selected: self.furniture_sel == Some(f.id), mesh }
             })
             .collect();
