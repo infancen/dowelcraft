@@ -1,5 +1,6 @@
 //! Cut in panel coordinates, before placement, picking and door motion.
 use boolmesh::{Vec3, prelude::*};
+use std::{collections::HashMap, sync::Arc};
 use dowel::{
     design::Part,
     geom::Frame,
@@ -130,38 +131,149 @@ fn cut(base: &Mesh, panel: &Panel) -> Result<Mesh, String> {
     Ok(m)
 }
 
-pub(super) fn build(parts: &[Part], skip: impl Fn(&Part) -> bool) -> Mesh {
-    let machined = |p: &Part| !p.panel.holes.is_empty() || !p.panel.grooves.is_empty();
-    let mut out = mesh::build(parts, |p| machined(p) || skip(p));
-    for (i, p) in parts.iter().enumerate().filter(|(_, p)| machined(p) && !skip(p)) {
-        let Some(frame) = p.panel.frame else { continue };
-        let mut local = p.clone();
-        local.panel.frame = Some(Frame::IDENTITY);
-        let base = mesh::build(&[local], |_| false);
-        if let Some((_, err)) = base.errors.first() {
-            out.errors.push((i, err.clone()));
-            continue;
-        }
-        // A malformed imported solid must not take down the window or hide the entire panel.
-        let m = match std::panic::catch_unwind(|| cut(&base, &p.panel)).unwrap_or_else(|_| Err("invalid solid".into())) {
-            Ok(m) => m,
-            Err(err) => {
-                out.errors.push((i, format!("machining: {err}")));
-                base
+// Exact local inputs to mesh::build and cut. Keep full keys so hash collisions
+// cannot alias different parts. Names, materials and placement don't affect geometry.
+fn geometry_key(p: &Panel) -> Vec<u64> {
+    use dowel::contour::Seg;
+    let bits = |x: f64| if x == 0. { 0 } else { x.to_bits() };
+    let mut key = vec![bits(p.thickness), p.segs.len() as u64, p.holes.len() as u64, p.grooves.len() as u64];
+    for &seg in &p.segs {
+        match seg {
+            Seg::Line { a, b } => {
+                key.push(0);
+                key.extend([a, b].into_iter().flatten().map(bits));
             }
-        };
-        let world = |v: [f32; 3]| frame.apply(v.map(f64::from)).map(|x| x as f32);
-        let offset = out.vertices.len() as u32;
-        out.indices.extend(m.indices.iter().map(|j| j + offset));
-        out.vertices.extend(m.vertices.into_iter().map(|v| Vertex {
-            pos: world(v.pos),
-            normal: frame.dir(v.normal.map(f64::from)).map(|x| x as f32),
-            part: i as u32,
-            ..v
-        }));
-        out.lines.extend(m.lines.into_iter().map(|(a, b, _)| (world(a), world(b), i as u32)));
+            Seg::Arc { a, b, c, ccw } => {
+                key.push(1 + u64::from(ccw));
+                key.extend([a, b, c].into_iter().flatten().map(bits));
+            }
+            Seg::Circle { c, r } => key.extend([3, bits(c[0]), bits(c[1]), bits(r)]),
+        }
     }
-    out
+    for h in &p.holes {
+        key.extend(h.pos.map(bits));
+        key.extend(h.dir.map(bits));
+        key.extend([bits(h.diameter), bits(h.depth)]);
+    }
+    for g in &p.grooves {
+        key.extend(g.path.into_iter().flatten().map(bits));
+        key.extend(g.across.map(bits));
+        key.extend(g.z.map(bits));
+    }
+    key
+}
+
+fn local_mesh(p: &Part) -> Mesh {
+    let mut local = p.clone();
+    local.panel.frame = Some(Frame::IDENTITY);
+    let mut base = mesh::build(&[local], |_| false);
+    if !base.errors.is_empty() || (p.panel.holes.is_empty() && p.panel.grooves.is_empty()) {
+        return base;
+    }
+    // A malformed imported solid must not take down the window or hide the entire panel.
+    match std::panic::catch_unwind(|| cut(&base, &p.panel)).unwrap_or_else(|_| Err("invalid solid".into())) {
+        Ok(m) => m,
+        Err(err) => {
+            base.errors.push((0, format!("machining: {err}")));
+            base
+        }
+    }
+}
+
+struct Placement {
+    local: Arc<Mesh>,
+    frame: Frame,
+    vertices: std::ops::Range<usize>,
+    lines: std::ops::Range<usize>,
+}
+
+#[derive(Default)]
+pub(crate) struct GeometryCache {
+    // Last revision using each shape, including hidden instances.
+    local: HashMap<Vec<u64>, (u64, Arc<Mesh>)>,
+    placed: Vec<Option<Placement>>,
+    world: Arc<Mesh>,
+    revision: Option<u64>,
+    #[cfg(test)]
+    builds: usize,
+}
+
+impl GeometryCache {
+    // All four views share the same world mesh for picking and GPU upload.
+    pub(crate) fn update(&mut self, parts: &[Part], revision: u64, skip: impl Fn(&Part) -> bool) -> &Arc<Mesh> {
+        if self.revision == Some(revision) {
+            return &self.world;
+        }
+        let mut placed = Vec::with_capacity(parts.len());
+        let (mut nv, mut nl, mut ni) = (0, 0, 0);
+        let mut changed = self.placed.len() != parts.len();
+        for (i, p) in parts.iter().enumerate() {
+            let key = geometry_key(&p.panel);
+            let frame = p.panel.frame.filter(|_| !skip(p));
+            // Retain already built hidden parts, but never build them just to cache them.
+            let entry = self.local.entry(key).and_modify(|(seen, _)| *seen = revision);
+            let next = frame.map(|frame| {
+                let (_, mesh) = entry.or_insert_with(|| {
+                    #[cfg(test)]
+                    { self.builds += 1; }
+                    (revision, Arc::new(local_mesh(p)))
+                });
+                let local = mesh.clone();
+                let vertices = nv..nv + local.vertices.len();
+                let lines = nl..nl + local.lines.len();
+                nv = vertices.end;
+                nl = lines.end;
+                ni += local.indices.len();
+                Placement { local, frame, vertices, lines }
+            });
+            changed |= self.world.kinds.get(i) != Some(&p.kind) || !same(self.placed.get(i).and_then(Option::as_ref), next.as_ref());
+            placed.push(next);
+        }
+        self.local.retain(|_, (seen, _)| *seen == revision);
+        self.revision = Some(revision);
+        if changed {
+            let mut out = Mesh {
+                vertices: Vec::with_capacity(nv),
+                indices: Vec::with_capacity(ni),
+                lines: Vec::with_capacity(nl),
+                kinds: parts.iter().map(|p| p.kind).collect(),
+                ..Mesh::default()
+            };
+            for (i, slot) in placed.iter().enumerate() {
+                let Some(place) = slot else { continue };
+                let m = &place.local;
+                let offset = place.vertices.start as u32;
+                out.indices.extend(m.indices.iter().map(|j| j + offset));
+                out.errors.extend(m.errors.iter().map(|(_, err)| (i, err.clone())));
+                // Unchanged placements can move within the packed buffers after edits.
+                if let Some(old) = self.placed.get(i).and_then(Option::as_ref).filter(|old| same(Some(old), Some(place))) {
+                    out.vertices.extend_from_slice(&self.world.vertices[old.vertices.clone()]);
+                    out.lines.extend_from_slice(&self.world.lines[old.lines.clone()]);
+                    continue;
+                }
+                let frame = place.frame;
+                let world = |v: [f32; 3]| frame.apply(v.map(f64::from)).map(|x| x as f32);
+                out.vertices.extend(m.vertices.iter().map(|v| Vertex {
+                    pos: world(v.pos),
+                    normal: frame.dir(v.normal.map(f64::from)).map(|x| x as f32),
+                    part: i as u32,
+                    ..*v
+                }));
+                out.lines.extend(m.lines.iter().map(|&(a, b, _)| (world(a), world(b), i as u32)));
+            }
+            self.world = Arc::new(out);
+            self.placed = placed;
+        }
+        &self.world
+    }
+}
+
+fn same(a: Option<&Placement>, b: Option<&Placement>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.frame == b.frame && Arc::ptr_eq(&a.local, &b.local),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -175,32 +287,52 @@ mod tests {
     fn profile_machining() {
         let path = std::env::var_os("DOWEL_BENCH_PROJECT").unwrap();
         let project = Project::load(&std::fs::read_to_string(path).unwrap()).unwrap();
-        let parts = design::build(&project).unwrap();
+        let mut parts = design::build(&project).unwrap();
         let holes: usize = parts.iter().map(|p| p.panel.holes.len()).sum();
         let grooves: usize = parts.iter().map(|p| p.panel.grooves.len()).sum();
         eprintln!("{} parts, {holes} holes, {grooves} grooves", parts.len());
-        for machining in [false, true] {
-            let make = || if machining { build(&parts, |_| false) } else { mesh::build(&parts, |_| false) };
-            let m = make();
-            let mut times = [std::time::Duration::ZERO; 21];
-            for time in &mut times {
+        let mut cache = GeometryCache::default();
+        let mut rev = 0;
+        let mut drilled: Vec<_> = parts.iter().enumerate().filter(|(_, p)| p.panel.frame.is_some() && !p.panel.holes.is_empty()).map(|(i, _)| i).collect();
+        drilled.sort_by_key(|&i| parts[i].panel.holes.len());
+        let edited = drilled.get(drilled.len() / 2).copied();
+        if let Some(i) = edited {
+            eprintln!("editing {} ({} holes)", parts[i].panel.name, parts[i].panel.holes.len());
+        }
+        for scenario in ["cold", "unchanged", "move", "diameter"] {
+            if edited.is_none() && matches!(scenario, "move" | "diameter") {
+                continue;
+            }
+            let mut times = Vec::new();
+            for run in 0..22 {
+                match scenario {
+                    "cold" => cache = GeometryCache::default(),
+                    "move" => parts[edited.unwrap()].panel.frame.as_mut().unwrap().origin[0] += 1.,
+                    "diameter" => parts[edited.unwrap()].panel.holes[0].diameter += 0.001,
+                    _ => {}
+                }
+                rev += 1;
+                let before = cache.builds;
                 let start = std::time::Instant::now();
-                let _mesh = make();
-                *time = start.elapsed();
+                let m = cache.update(&parts, rev, |_| false);
+                let elapsed = start.elapsed();
+                assert!(m.errors.is_empty(), "{:?}", m.errors);
+                if run > 0 {
+                    times.push(elapsed);
+                } else {
+                    assert!(m.indices.chunks_exact(3).all(|t| t.iter().all(|&i| m.vertices[i as usize].machined == m.vertices[t[0] as usize].machined)));
+                    eprintln!("{scenario}: {} triangles, {} vertices, {} lines", m.indices.len() / 3, m.vertices.len(), m.lines.len());
+                }
+                if run == 0 {
+                    eprintln!("local builds: {}", cache.builds - before);
+                }
             }
             times.sort();
-            let mixed = m.indices.chunks_exact(3).filter(|t| {
-                t.iter().any(|&i| m.vertices[i as usize].machined != m.vertices[t[0] as usize].machined)
-            }).count();
-            eprintln!("machining={machining}: {} triangles, {} vertices, {} lines, {mixed} mixed triangles, median {:?}, min {:?}, max {:?}, errors {:?}",
-                m.indices.len() / 3, m.vertices.len(), m.lines.len(), times[10], times[0], times[20], m.errors);
-            assert!(m.errors.is_empty());
-            assert_eq!(mixed, 0);
+            eprintln!("{scenario}: median {:?}, min {:?}, max {:?}", times[10], times[0], times[20]);
         }
     }
 
-    #[test]
-    fn cut_depths_and_through_hole() {
+    fn drilled_panel() -> Vec<Part> {
         let mut s = Session::new(Project::new("test"));
         s.execute("material.add", &json!({"name":"board","thickness":16})).unwrap();
         s.execute(
@@ -237,7 +369,52 @@ mod tests {
                 depth: 30.,
             },
         ];
-        let m = build(&parts, |_| false);
+        parts
+    }
+
+    #[test]
+    fn cache_reuses_shapes_and_repacks_changed_instances() {
+        let mut parts = drilled_panel();
+        parts.push(parts[0].clone());
+        parts[1].panel.frame.as_mut().unwrap().origin[0] = 500.;
+        let mut cache = GeometryCache::default();
+        let initial = cache.update(&parts, 0, |_| false).clone();
+        assert_eq!(cache.builds, 1);
+        assert!(initial.vertices.iter().any(|v| v.part == 1 && v.pos[0] >= 500.));
+        parts[1].panel.name = "copy".into();
+        parts[1].panel.material = "new finish".into();
+        assert!(Arc::ptr_eq(&initial, cache.update(&parts, 1, |_| false)));
+
+        parts[0].panel.frame.as_mut().unwrap().origin[1] = 25.;
+        let moved = cache.update(&parts, 2, |_| false);
+        assert_eq!(moved.vertices[0].pos[1], initial.vertices[0].pos[1] + 25.);
+        assert_eq!(cache.builds, 1);
+        // Change the packed offsets of the unchanged second panel.
+        parts[0].panel.holes.pop();
+        cache.update(&parts, 3, |_| false);
+        assert_eq!(cache.builds, 2);
+        parts[0].panel.grooves[0].z[0] += 1.;
+        cache.update(&parts, 4, |_| false);
+        assert_eq!(cache.builds, 3);
+        assert_eq!(cache.local.len(), 2);
+        let fresh = GeometryCache::default().update(&parts, 0, |_| false).clone();
+        assert_eq!(cache.world.vertices, fresh.vertices);
+        assert_eq!(cache.world.indices, fresh.indices);
+        assert_eq!(cache.world.lines, fresh.lines);
+        let hidden = cache.update(&parts, 5, |_| true);
+        assert!(hidden.vertices.is_empty());
+        parts.swap(0, 1);
+        cache.update(&parts, 6, |_| false);
+        assert_eq!(cache.builds, 3);
+        assert!(cache.world.vertices.iter().all(|v| (v.part == 0) == (v.pos[0] >= 500.)));
+        cache.update(&[], 7, |_| false);
+        assert!(cache.local.is_empty());
+    }
+
+    #[test]
+    fn cut_depths_and_through_hole() {
+        let parts = drilled_panel();
+        let m = GeometryCache::default().update(&parts, 0, |_| false).clone();
         assert!(m.errors.is_empty(), "{:?}", m.errors);
         assert!(m.vertices.iter().any(|v| v.machined));
         for tri in m.indices.chunks_exact(3) {
@@ -274,7 +451,7 @@ mod tests {
         let project = Project::load(include_str!("../../../../examples/kitchen/kitchen.dcraft")).unwrap();
         let parts = design::build(&project).unwrap();
         assert!(parts.iter().any(|p| !p.panel.holes.is_empty()));
-        let m = build(&parts, |_| false);
+        let m = GeometryCache::default().update(&parts, 0, |_| false).clone();
         assert!(m.errors.is_empty(), "{:?}", m.errors);
     }
 

@@ -3,6 +3,7 @@
 //! the wheel zooms. Renders into its own texture (with antialiasing and depth) and is shown as an image.
 
 mod machining;
+pub(crate) use machining::GeometryCache;
 
 use dowel::design::{Guide, Kind, Part};
 use dowel::mesh::{self, Mesh};
@@ -559,7 +560,7 @@ pub struct Viewport {
     gpu: Option<Gpu>,
     scene: Option<Scene>,
     /// CPU-side mesh: for click-picking parts and recoloring the selection.
-    mesh: Mesh,
+    mesh: std::sync::Arc<Mesh>,
     /// Part revision the mesh was built from, and the selection the scene was built with.
     revision: Option<u64>,
     selected: Option<Vec<usize>>,
@@ -619,7 +620,7 @@ impl Default for Viewport {
             furniture_built: Vec::new(),
             gpu: None,
             scene: None,
-            mesh: Mesh::default(),
+            mesh: Default::default(),
             revision: None,
             selected: None,
             errors: Vec::new(),
@@ -1335,7 +1336,8 @@ impl Viewport {
 
     /// Model window. `revision` changes when parts change — then the mesh is rebuilt.
     /// Returns the click (on a part, on empty space, right button) and the window response — the menu attaches to it.
-    pub fn show(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame, parts: &[Part], revision: u64, selected: &[usize], skip: impl Fn(&Part) -> bool) -> (Click, Option<egui::Response>) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn show(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame, parts: &[Part], revision: u64, selected: &[usize], skip: impl Fn(&Part) -> bool, cache: &mut GeometryCache) -> (Click, Option<egui::Response>) {
         let Some(rs) = frame.wgpu_render_state() else {
             ui.label(crate::i18n::t("3D is unavailable: the window started without a GPU (wgpu)."));
             return (Click::None, None);
@@ -1344,7 +1346,7 @@ impl Viewport {
             self.gpu = Some(Gpu::new(&rs.device, &rs.queue));
         }
         if self.revision != Some(revision) {
-            self.mesh = machining::build(parts, &skip);
+            self.mesh = cache.update(parts, revision, &skip).clone();
             self.errors = self.mesh.errors.iter().map(|(i, e)| (parts[*i].panel.name.clone(), e.clone())).collect();
             if self.revision.is_none() {
                 self.fitted = false;

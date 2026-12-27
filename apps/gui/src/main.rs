@@ -581,6 +581,7 @@ struct App {
     parts: Result<Vec<Part>, String>,
     /// Bumped on every change to parts or their visibility: the model view rebuilds its mesh.
     revision: u64,
+    geometry: viewport::GeometryCache,
     viewport: viewport::Viewport,
     /// "4 views" (like "Projections" in Bazis): front, left, top, and the main view is axonometric.
     quad: bool,
@@ -674,6 +675,7 @@ impl Default for App {
             live: None,
             parts: Ok(Vec::new()),
             revision: 0,
+            geometry: Default::default(),
             viewport: viewport::Viewport::default(),
             quad: false,
             quad_max: None,
@@ -2267,11 +2269,11 @@ impl App {
             };
             for (v, c) in self.views.iter_mut().zip(cells) {
                 if let Some(c) = c {
-                    clicks.push(ui.scope_builder(egui::UiBuilder::new().max_rect(c), |ui| v.show(ui, frame, parts, self.revision, &selected, skip)).inner);
+                    clicks.push(ui.scope_builder(egui::UiBuilder::new().max_rect(c), |ui| v.show(ui, frame, parts, self.revision, &selected, skip, &mut self.geometry)).inner);
                 }
             }
             if let Some(c) = cells[3] {
-                clicks.push(ui.scope_builder(egui::UiBuilder::new().max_rect(c), |ui| self.viewport.show(ui, frame, parts, self.revision, &selected, skip)).inner);
+                clicks.push(ui.scope_builder(egui::UiBuilder::new().max_rect(c), |ui| self.viewport.show(ui, frame, parts, self.revision, &selected, skip, &mut self.geometry)).inner);
             }
             // Button in the view corner: maximize to the whole area / restore the four views.
             for (i, c) in cells.iter().enumerate() {
@@ -2284,7 +2286,7 @@ impl App {
             }
             ui.allocate_rect(r, egui::Sense::hover());
         } else {
-            clicks.push(self.viewport.show(ui, frame, parts, self.revision, &selected, skip));
+            clicks.push(self.viewport.show(ui, frame, parts, self.revision, &selected, skip, &mut self.geometry));
         }
         let mut act = None;
         for (c, mut resp) in clicks {
