@@ -411,6 +411,14 @@ Group	Сгруппировать
 Group the selection into a block: it moves and copies together	Собрать выделенное в группу (блок): двигается и копируется вместе
 Select a group (click its name) — its contents move one level up	Выделите группу (щелчок по её названию) — её содержимое выйдет на уровень выше
 Show hidden	Показать скрытые
+Holes and grooves in 3D	Отверстия и пазы в 3D
+Show in 3D	Показать в 3D
+Groove count	Пазов
+Enable holes and grooves in View first	Включите «Отверстия и пазы в 3D» в меню «Вид»
+No machining of this type	На детали нет такой обработки
+Partly visible. Show all holes and grooves	Видна часть обработки. Показать все отверстия и пазы
+Hide holes and grooves in 3D	Скрыть отверстия и пазы в 3D
+Show holes and grooves in 3D	Показать отверстия и пазы в 3D
 New	Новый
 Open	Открыть
 Save as	Сохранить как

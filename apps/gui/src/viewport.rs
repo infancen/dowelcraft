@@ -3,7 +3,7 @@
 //! the wheel zooms. Renders into its own texture (with antialiasing and depth) and is shown as an image.
 
 mod machining;
-pub(crate) use machining::GeometryCache;
+pub(crate) use machining::{GeometryCache, Machining};
 
 use dowel::design::{Guide, Kind, Part};
 use dowel::mesh::{self, Mesh};
@@ -1337,7 +1337,7 @@ impl Viewport {
     /// Model window. `revision` changes when parts change — then the mesh is rebuilt.
     /// Returns the click (on a part, on empty space, right button) and the window response — the menu attaches to it.
     #[allow(clippy::too_many_arguments)]
-    pub fn show(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame, parts: &[Part], revision: u64, selected: &[usize], skip: impl Fn(&Part) -> bool, cache: &mut GeometryCache) -> (Click, Option<egui::Response>) {
+    pub fn show(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame, parts: &[Part], revision: u64, selected: &[usize], skip: impl Fn(&Part) -> bool, mesh: &std::sync::Arc<Mesh>) -> (Click, Option<egui::Response>) {
         let Some(rs) = frame.wgpu_render_state() else {
             ui.label(crate::i18n::t("3D is unavailable: the window started without a GPU (wgpu)."));
             return (Click::None, None);
@@ -1346,7 +1346,7 @@ impl Viewport {
             self.gpu = Some(Gpu::new(&rs.device, &rs.queue));
         }
         if self.revision != Some(revision) {
-            self.mesh = cache.update(parts, revision, &skip).clone();
+            self.mesh = mesh.clone();
             self.errors = self.mesh.errors.iter().map(|(i, e)| (parts[*i].panel.name.clone(), e.clone())).collect();
             if self.revision.is_none() {
                 self.fitted = false;

@@ -133,10 +133,12 @@ fn cut(base: &Mesh, panel: &Panel) -> Result<Mesh, String> {
 
 // Exact local inputs to mesh::build and cut. Keep full keys so hash collisions
 // cannot alias different parts. Names, materials and placement don't affect geometry.
-fn geometry_key(p: &Panel) -> Vec<u64> {
+fn geometry_key(p: &Panel, show: Machining) -> Vec<u64> {
     use dowel::contour::Seg;
     let bits = |x: f64| if x == 0. { 0 } else { x.to_bits() };
-    let mut key = vec![bits(p.thickness), p.segs.len() as u64, p.holes.len() as u64, p.grooves.len() as u64];
+    let holes = if show.holes { &p.holes[..] } else { &[] };
+    let grooves = if show.grooves { &p.grooves[..] } else { &[] };
+    let mut key = vec![bits(p.thickness), p.segs.len() as u64, holes.len() as u64, grooves.len() as u64];
     for &seg in &p.segs {
         match seg {
             Seg::Line { a, b } => {
@@ -150,12 +152,12 @@ fn geometry_key(p: &Panel) -> Vec<u64> {
             Seg::Circle { c, r } => key.extend([3, bits(c[0]), bits(c[1]), bits(r)]),
         }
     }
-    for h in &p.holes {
+    for h in holes {
         key.extend(h.pos.map(bits));
         key.extend(h.dir.map(bits));
         key.extend([bits(h.diameter), bits(h.depth)]);
     }
-    for g in &p.grooves {
+    for g in grooves {
         key.extend(g.path.into_iter().flatten().map(bits));
         key.extend(g.across.map(bits));
         key.extend(g.z.map(bits));
@@ -163,15 +165,32 @@ fn geometry_key(p: &Panel) -> Vec<u64> {
     key
 }
 
-fn local_mesh(p: &Part) -> Mesh {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Machining {
+    pub holes: bool,
+    pub grooves: bool,
+}
+
+impl Machining {
+    pub const ALL: Self = Self { holes: true, grooves: true };
+    pub const NONE: Self = Self { holes: false, grooves: false };
+}
+
+fn local_mesh(p: &Part, show: Machining) -> Mesh {
     let mut local = p.clone();
     local.panel.frame = Some(Frame::IDENTITY);
-    let mut base = mesh::build(&[local], |_| false);
-    if !base.errors.is_empty() || (p.panel.holes.is_empty() && p.panel.grooves.is_empty()) {
+    if !show.holes {
+        local.panel.holes.clear();
+    }
+    if !show.grooves {
+        local.panel.grooves.clear();
+    }
+    let mut base = mesh::build(std::slice::from_ref(&local), |_| false);
+    if !base.errors.is_empty() || (local.panel.holes.is_empty() && local.panel.grooves.is_empty()) {
         return base;
     }
     // A malformed imported solid must not take down the window or hide the entire panel.
-    match std::panic::catch_unwind(|| cut(&base, &p.panel)).unwrap_or_else(|_| Err("invalid solid".into())) {
+    match std::panic::catch_unwind(|| cut(&base, &local.panel)).unwrap_or_else(|_| Err("invalid solid".into())) {
         Ok(m) => m,
         Err(err) => {
             base.errors.push((0, format!("machining: {err}")));
@@ -200,7 +219,12 @@ pub(crate) struct GeometryCache {
 
 impl GeometryCache {
     // All four views share the same world mesh for picking and GPU upload.
-    pub(crate) fn update(&mut self, parts: &[Part], revision: u64, skip: impl Fn(&Part) -> bool) -> &Arc<Mesh> {
+    #[cfg(test)]
+    fn update(&mut self, parts: &[Part], revision: u64, skip: impl Fn(&Part) -> bool) -> &Arc<Mesh> {
+        self.visible_mesh(parts, revision, skip, |_| Machining::ALL)
+    }
+
+    pub(crate) fn visible_mesh(&mut self, parts: &[Part], revision: u64, skip: impl Fn(&Part) -> bool, visibility: impl Fn(usize) -> Machining) -> &Arc<Mesh> {
         if self.revision == Some(revision) {
             return &self.world;
         }
@@ -208,7 +232,12 @@ impl GeometryCache {
         let (mut nv, mut nl, mut ni) = (0, 0, 0);
         let mut changed = self.placed.len() != parts.len();
         for (i, p) in parts.iter().enumerate() {
-            let key = geometry_key(&p.panel);
+            let show = visibility(i);
+            // Keep the expensive full shape warm while displaying a simplified one.
+            if show != Machining::ALL && let Some((seen, _)) = self.local.get_mut(&geometry_key(&p.panel, Machining::ALL)) {
+                *seen = revision;
+            }
+            let key = geometry_key(&p.panel, show);
             let frame = p.panel.frame.filter(|_| !skip(p));
             // Retain already built hidden parts, but never build them just to cache them.
             let entry = self.local.entry(key).and_modify(|(seen, _)| *seen = revision);
@@ -216,7 +245,7 @@ impl GeometryCache {
                 let (_, mesh) = entry.or_insert_with(|| {
                     #[cfg(test)]
                     { self.builds += 1; }
-                    (revision, Arc::new(local_mesh(p)))
+                    (revision, Arc::new(local_mesh(p, show)))
                 });
                 let local = mesh.clone();
                 let vertices = nv..nv + local.vertices.len();
@@ -409,6 +438,30 @@ mod tests {
         assert!(cache.world.vertices.iter().all(|v| (v.part == 0) == (v.pos[0] >= 500.)));
         cache.update(&[], 7, |_| false);
         assert!(cache.local.is_empty());
+    }
+
+    #[test]
+    fn visibility_filters_tools_without_mutating_the_panel_or_losing_full_mesh() {
+        let parts = drilled_panel();
+        let mut cache = GeometryCache::default();
+        let full = cache.update(&parts, 0, |_| false).clone();
+        for (rev, show) in [Machining::NONE, Machining { holes: true, grooves: false }, Machining { holes: false, grooves: true }].into_iter().enumerate() {
+            let m = cache.visible_mesh(&parts, rev as u64 + 1, |_| false, |_| show);
+            assert!(m.errors.is_empty());
+            let depth = |y| m.indices.as_chunks::<3>().0.iter()
+                .filter_map(|t| super::super::hit([50.1, y, 20.], [0., 0., -1.], &t.map(|i| m.vertices[i as usize].pos)))
+                .min_by(f32::total_cmp).unwrap_or(f32::INFINITY);
+            assert_eq!(depth(100.).is_infinite(), show.holes);
+            assert!((depth(50.) - if show.grooves { 12. } else { 4. }).abs() < 0.001);
+            if show == Machining::NONE {
+                assert_eq!(m.indices.len(), 36);
+            }
+        }
+        let restored = cache.update(&parts, 4, |_| false);
+        assert_eq!(restored.vertices, full.vertices);
+        assert_eq!(cache.builds, 4);
+        assert_eq!(parts[0].panel.holes.len(), 3);
+        assert_eq!(parts[0].panel.grooves.len(), 1);
     }
 
     #[test]
