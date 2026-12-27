@@ -111,7 +111,9 @@ fn cut(base: &Mesh, panel: &Panel) -> Result<Mesh, String> {
     for (i, h) in solid.hs.iter().enumerate() {
         let normal = solid.fns[i / 3];
         let pos = solid.ps[h.tail].as_vec3().to_array();
-        let attr = solid.vals[h.prop];
+        // boolmesh already expands shared properties into one value per half-edge.
+        // h.prop identifies shared data, not an index into the expanded array.
+        let attr = solid.vals[i];
         m.vertices.push(Vertex {
             pos,
             normal: normal.as_vec3().to_array(),
@@ -169,6 +171,35 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    #[ignore = "set DOWEL_BENCH_PROJECT to a .dcraft file and run in release mode"]
+    fn profile_machining() {
+        let path = std::env::var_os("DOWEL_BENCH_PROJECT").unwrap();
+        let project = Project::load(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let parts = design::build(&project).unwrap();
+        let holes: usize = parts.iter().map(|p| p.panel.holes.len()).sum();
+        let grooves: usize = parts.iter().map(|p| p.panel.grooves.len()).sum();
+        eprintln!("{} parts, {holes} holes, {grooves} grooves", parts.len());
+        for machining in [false, true] {
+            let make = || if machining { build(&parts, |_| false) } else { mesh::build(&parts, |_| false) };
+            let m = make();
+            let mut times = [std::time::Duration::ZERO; 21];
+            for time in &mut times {
+                let start = std::time::Instant::now();
+                let _mesh = make();
+                *time = start.elapsed();
+            }
+            times.sort();
+            let mixed = m.indices.chunks_exact(3).filter(|t| {
+                t.iter().any(|&i| m.vertices[i as usize].machined != m.vertices[t[0] as usize].machined)
+            }).count();
+            eprintln!("machining={machining}: {} triangles, {} vertices, {} lines, {mixed} mixed triangles, median {:?}, min {:?}, max {:?}, errors {:?}",
+                m.indices.len() / 3, m.vertices.len(), m.lines.len(), times[10], times[0], times[20], m.errors);
+            assert!(m.errors.is_empty());
+            assert_eq!(mixed, 0);
+        }
+    }
+
+    #[test]
     fn cut_depths_and_through_hole() {
         let mut s = Session::new(Project::new("test"));
         s.execute("material.add", &json!({"name":"board","thickness":16})).unwrap();
@@ -209,6 +240,18 @@ mod tests {
         let m = build(&parts, |_| false);
         assert!(m.errors.is_empty(), "{:?}", m.errors);
         assert!(m.vertices.iter().any(|v| v.machined));
+        for tri in m.indices.chunks_exact(3) {
+            let a = &m.vertices[tri[0] as usize];
+            for &i in tri {
+                let v = &m.vertices[i as usize];
+                assert_eq!(v.machined, a.machined, "mixed shading on {tri:?}");
+                let [x, y, z] = v.pos;
+                if v.normal[2].abs() > 0.999 && (z == 0. || z == 16.) {
+                    assert!(!v.machined);
+                    assert!((v.uv[0] - x).abs() < 0.001 && (v.uv[1] - y).abs() < 0.001);
+                }
+            }
+        }
         let distance = |o, d| {
             m.indices
                 .as_chunks::<3>()
